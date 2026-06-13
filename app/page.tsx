@@ -1,65 +1,117 @@
-import Image from "next/image";
+import Link from "next/link";
+import { Calendar } from "@/components/Calendar";
+import { MatchCard } from "@/components/MatchCard";
+import {
+  getCalendarDays,
+  getDataStatus,
+  getMatchesForDate,
+} from "@/lib/queries";
+import { supabase } from "@/lib/supabase";
 
-export default function Home() {
+export const dynamic = "force-dynamic";
+
+async function getNextMatches() {
+  const { data } = await supabase
+    .from("matches")
+    .select(
+      "*, home:teams!matches_home_team_id_fkey(*), away:teams!matches_away_team_id_fkey(*)"
+    )
+    .neq("status", "FINISHED")
+    .order("utc_date", { ascending: true })
+    .limit(4);
+  if (!data?.length) return [];
+  const ids = data.map((m) => m.id);
+  const { data: preds } = await supabase
+    .from("predictions")
+    .select("*")
+    .in("match_id", ids)
+    .eq("is_latest", true);
+  const byMatch = new Map((preds ?? []).map((p) => [p.match_id, p]));
+  return data.map((m) => ({ ...m, prediction: byMatch.get(m.id) ?? null }));
+}
+
+export default async function Home() {
+  const [days, status] = await Promise.all([getCalendarDays(), getDataStatus()]);
+
+  if (!days.length) {
+    return <EmptyState status={status} />;
+  }
+
+  const initialMonth = days[0].date.slice(0, 7);
+  const next = (await getNextMatches()) as unknown as Awaited<
+    ReturnType<typeof getMatchesForDate>
+  >;
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.tsx file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+    <div className="grid gap-6 lg:grid-cols-[1.5fr_1fr]">
+      <section>
+        <h1 className="mb-3 text-xl font-semibold">Match calendar</h1>
+        <Calendar days={days} initialMonth={initialMonth} />
+        <p className="mt-3 text-xs text-muted">
+          Click any highlighted day to see its matches and full predictions.
+        </p>
+      </section>
+      <section>
+        <h2 className="mb-3 text-xl font-semibold">Up next</h2>
+        <div className="space-y-3">
+          {next.length ? (
+            next.map((m) => <MatchCard key={m.id} match={m} />)
+          ) : (
+            <p className="text-sm text-muted">
+              No upcoming matches — the tournament may be complete.
+            </p>
+          )}
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
+      </section>
+    </div>
+  );
+}
+
+function EmptyState({
+  status,
+}: {
+  status: Awaited<ReturnType<typeof getDataStatus>>;
+}) {
+  return (
+    <div className="mx-auto max-w-xl rounded-2xl border border-border bg-surface p-8">
+      <h1 className="text-2xl font-semibold">🔥 Prometheus is ready</h1>
+      <p className="mt-2 text-muted">
+        The database and model are set up, but no match data has been ingested
+        yet. Two steps:
+      </p>
+      <ol className="mt-4 space-y-3 text-sm">
+        <li>
+          <span className="font-medium text-foreground">
+            1. Add a free football-data.org token.
+          </span>{" "}
+          Register at{" "}
+          <Link
+            href="https://www.football-data.org/client/register"
+            className="text-accent underline"
             target="_blank"
-            rel="noopener noreferrer"
           >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
-      </main>
+            football-data.org/client/register
+          </Link>{" "}
+          and paste it into{" "}
+          <code className="rounded bg-surface-2 px-1">.env.local</code> as{" "}
+          <code className="rounded bg-surface-2 px-1">
+            FOOTBALL_DATA_API_KEY
+          </code>
+          .
+        </li>
+        <li>
+          <span className="font-medium text-foreground">
+            2. Ingest the data.
+          </span>{" "}
+          Run <code className="rounded bg-surface-2 px-1">npm run sync</code> in
+          the terminal, or hit the{" "}
+          <span className="font-medium text-accent">Sync</span> button above.
+        </li>
+      </ol>
+      <p className="mt-5 text-xs text-muted">
+        Current DB: {status.teams} teams · {status.matches} matches ·{" "}
+        {status.predictions} predictions
+      </p>
     </div>
   );
 }
