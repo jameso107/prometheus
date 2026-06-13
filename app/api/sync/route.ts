@@ -1,15 +1,14 @@
 import { NextResponse } from "next/server";
-import { runFullSync } from "@/lib/sync";
+import { runHourly, runFullSync } from "@/lib/sync";
 
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
 export async function POST(req: Request) {
   const url = new URL(req.url);
-  const news = url.searchParams.get("news") !== "false";
-  const llm = url.searchParams.get("llm") !== "false";
+  const full = url.searchParams.get("full") === "true";
   try {
-    const result = await runFullSync({ news, llm });
+    const result = full ? await runFullSync() : await runHourly();
     return NextResponse.json({ ok: true, result });
   } catch (e) {
     return NextResponse.json(

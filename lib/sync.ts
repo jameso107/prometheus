@@ -7,20 +7,24 @@ import {
   type FdMatch,
 } from "./footballData";
 import { fetchTeamNews } from "./news";
-import { seedEloFor } from "./elo-seed";
 import {
   predictMatch,
+  simulateMatch,
   updateElo,
   brierScore,
-  type ModelResult,
+  rps,
+  logLoss,
 } from "./model";
-import { analyzeMatch, hasLlm, providerTag } from "./llm";
+import { blend } from "./odds";
+import { PARAMS, HOSTS, MODEL_WEIGHT } from "./params";
 import { localDate } from "./time";
-
-type TeamRow = { id: number; fd_id: number | null; name: string; elo: number };
 
 async function log(kind: string, detail: string, ok = true) {
   await supabase.from("sync_log").insert({ kind, detail, ok });
+}
+
+function hostHfaFor(name: string | undefined | null): number {
+  return name && HOSTS.has(name) ? PARAMS.hostHFA : 0;
 }
 
 /* ----------------------------- fixtures + teams ---------------------------- */
@@ -28,16 +32,16 @@ async function log(kind: string, detail: string, ok = true) {
 export async function syncFixtures(): Promise<{ teams: number; matches: number }> {
   const [fdTeams, fdMatches] = await Promise.all([fetchTeams(), fetchMatches()]);
 
-  // Teams from the dedicated endpoint, plus any seen only inside matches.
-  const teamMap = new Map<number, { name: string; shortName?: string | null; tla?: string | null; crest?: string | null }>();
+  const teamMap = new Map<
+    number,
+    { name: string; shortName?: string | null; tla?: string | null; crest?: string | null }
+  >();
   for (const t of fdTeams) teamMap.set(t.id, t);
-  for (const m of fdMatches) {
-    for (const t of [m.homeTeam, m.awayTeam]) {
+  for (const m of fdMatches)
+    for (const t of [m.homeTeam, m.awayTeam])
       if (t?.id && !teamMap.has(t.id)) teamMap.set(t.id, t);
-    }
-  }
 
-  // Existing teams so we only seed Elo for brand-new ones.
+  // existing teams: only seed brand-new ones at a neutral 1500 (build-elo fills real values)
   const { data: existing } = await supabase.from("teams").select("fd_id");
   const known = new Set((existing ?? []).map((r) => r.fd_id));
 
@@ -51,16 +55,13 @@ export async function syncFixtures(): Promise<{ teams: number; matches: number }
         crest: t.crest ?? null,
         updated_at: new Date().toISOString(),
       };
-      if (!known.has(fd_id)) row.elo = seedEloFor(t.name, t.tla);
+      if (!known.has(fd_id)) row.elo = 1500;
       return row;
     }
   );
-
-  if (teamRows.length) {
+  if (teamRows.length)
     await supabase.from("teams").upsert(teamRows, { onConflict: "fd_id" });
-  }
 
-  // Re-read to map fd_id -> internal id.
   const { data: allTeams } = await supabase.from("teams").select("id, fd_id");
   const idByFd = new Map<number, number>();
   for (const t of allTeams ?? []) if (t.fd_id != null) idByFd.set(t.fd_id, t.id);
@@ -84,10 +85,8 @@ export async function syncFixtures(): Promise<{ teams: number; matches: number }
     raw: m as unknown as Json,
     updated_at: new Date().toISOString(),
   }));
-
-  if (matchRows.length) {
+  if (matchRows.length)
     await supabase.from("matches").upsert(matchRows, { onConflict: "fd_id" });
-  }
 
   await log("fixtures", `${teamRows.length} teams, ${matchRows.length} matches`);
   return { teams: teamRows.length, matches: matchRows.length };
@@ -96,7 +95,6 @@ export async function syncFixtures(): Promise<{ teams: number; matches: number }
 /* ----------------------- results -> Elo + accuracy ------------------------- */
 
 export async function processResults(): Promise<{ eloUpdated: number; scored: number }> {
-  // Finished matches in chronological order.
   const { data: finished } = await supabase
     .from("matches")
     .select(
@@ -107,54 +105,39 @@ export async function processResults(): Promise<{ eloUpdated: number; scored: nu
     .not("away_score", "is", null)
     .order("utc_date", { ascending: true });
 
-  // Which matches already moved Elo.
-  const { data: doneElo } = await supabase
-    .from("elo_history")
-    .select("match_id");
+  const { data: doneElo } = await supabase.from("elo_history").select("match_id");
   const eloDone = new Set((doneElo ?? []).map((r) => r.match_id));
 
   let eloUpdated = 0;
   for (const m of finished ?? []) {
     if (eloDone.has(m.id) || m.home_team_id == null || m.away_team_id == null)
       continue;
-
     const { data: teams } = await supabase
       .from("teams")
-      .select("id, elo")
+      .select("id, name, elo")
       .in("id", [m.home_team_id, m.away_team_id]);
     const homeT = teams?.find((t) => t.id === m.home_team_id);
     const awayT = teams?.find((t) => t.id === m.away_team_id);
     if (!homeT || !awayT) continue;
 
+    const hfa = hostHfaFor(homeT.name); // WC neutral except hosts
     const next = updateElo(
       homeT.elo,
       awayT.elo,
       m.home_score!,
-      m.away_score!
+      m.away_score!,
+      hfa,
+      PARAMS.eloK
     );
     await supabase.from("teams").update({ elo: next.home }).eq("id", homeT.id);
     await supabase.from("teams").update({ elo: next.away }).eq("id", awayT.id);
     await supabase.from("elo_history").insert([
-      {
-        team_id: homeT.id,
-        match_id: m.id,
-        elo_before: homeT.elo,
-        elo_after: next.home,
-        reason: "match result",
-      },
-      {
-        team_id: awayT.id,
-        match_id: m.id,
-        elo_before: awayT.elo,
-        elo_after: next.away,
-        reason: "match result",
-      },
+      { team_id: homeT.id, match_id: m.id, elo_before: homeT.elo, elo_after: next.home, reason: "match result" },
+      { team_id: awayT.id, match_id: m.id, elo_before: awayT.elo, elo_after: next.away, reason: "match result" },
     ]);
     eloUpdated++;
   }
 
-  // Score predictions for finished matches that have a latest prediction
-  // and no accuracy row yet.
   const { data: scoredAlready } = await supabase
     .from("prediction_accuracy")
     .select("match_id");
@@ -166,7 +149,7 @@ export async function processResults(): Promise<{ eloUpdated: number; scored: nu
     const { data: preds } = await supabase
       .from("predictions")
       .select(
-        "id, home_win_prob, draw_prob, away_win_prob, pred_home_score_mode, pred_away_score_mode, pred_home_possession"
+        "id, home_win_prob, draw_prob, away_win_prob, pred_home_score_mode, pred_away_score_mode"
       )
       .eq("match_id", m.id)
       .eq("is_latest", true)
@@ -179,6 +162,7 @@ export async function processResults(): Promise<{ eloUpdated: number; scored: nu
       draw: p.draw_prob ?? 1 / 3,
       away: p.away_win_prob ?? 1 / 3,
     };
+    const w = m.winner as "HOME_TEAM" | "AWAY_TEAM" | "DRAW";
     const predOutcome =
       probs.home >= probs.draw && probs.home >= probs.away
         ? "HOME_TEAM"
@@ -192,13 +176,14 @@ export async function processResults(): Promise<{ eloUpdated: number; scored: nu
     await supabase.from("prediction_accuracy").insert({
       prediction_id: p.id,
       match_id: m.id,
-      outcome_correct: predOutcome === m.winner,
+      outcome_correct: predOutcome === w,
       exact_score:
         p.pred_home_score_mode === m.home_score &&
         p.pred_away_score_mode === m.away_score,
-      brier_score: brierScore(probs, m.winner as "HOME_TEAM" | "AWAY_TEAM" | "DRAW"),
+      brier_score: brierScore(probs, w),
+      rps: rps(probs, w),
+      log_loss: logLoss(probs, w),
       score_abs_error: scoreErr,
-      possession_abs_error: null,
     });
     scored++;
   }
@@ -215,7 +200,6 @@ export async function syncNews(): Promise<number> {
   for (const t of teams ?? []) {
     try {
       const items = await fetchTeamNews(t.name);
-      if (!items.length) continue;
       const rows = items
         .filter((i) => i.url && i.title)
         .map((i) => ({
@@ -226,6 +210,7 @@ export async function syncNews(): Promise<number> {
           snippet: i.snippet,
           published_at: i.publishedAt,
         }));
+      if (!rows.length) continue;
       const { error } = await supabase
         .from("news_items")
         .upsert(rows, { onConflict: "team_id,url", ignoreDuplicates: true });
@@ -240,126 +225,58 @@ export async function syncNews(): Promise<number> {
 
 /* ------------------------------ predictions -------------------------------- */
 
-async function teamForm(teamId: number): Promise<string> {
-  const { data } = await supabase
-    .from("matches")
-    .select("home_team_id, away_team_id, home_score, away_score, winner")
-    .or(`home_team_id.eq.${teamId},away_team_id.eq.${teamId}`)
-    .eq("status", "FINISHED")
-    .not("winner", "is", null)
-    .order("utc_date", { ascending: false })
-    .limit(5);
-  return (data ?? [])
-    .map((m) => {
-      const isHome = m.home_team_id === teamId;
-      if (m.winner === "DRAW") return "D";
-      const won =
-        (isHome && m.winner === "HOME_TEAM") ||
-        (!isHome && m.winner === "AWAY_TEAM");
-      return won ? "W" : "L";
-    })
-    .join(" ");
-}
-
-async function teamNewsHeadlines(teamId: number): Promise<string[]> {
-  const { data } = await supabase
-    .from("news_items")
-    .select("title")
-    .eq("team_id", teamId)
-    .order("published_at", { ascending: false, nullsFirst: false })
-    .limit(6);
-  return (data ?? []).map((n) => n.title);
-}
-
-function applyDeltas(model: ModelResult, dHome: number, dDraw: number, dAway: number) {
-  let h = Math.max(0.01, model.homeWinProb + dHome);
-  let d = Math.max(0.01, model.drawProb + dDraw);
-  let a = Math.max(0.01, model.awayWinProb + dAway);
-  const s = h + d + a;
-  h /= s;
-  d /= s;
-  a /= s;
-  return { h, d, a };
-}
-
-export async function generatePredictions(useLlm = true): Promise<number> {
+export async function generatePredictions(): Promise<number> {
   const { data: upcoming } = await supabase
     .from("matches")
     .select(
-      "id, utc_date, stage, group_name, home_team_id, away_team_id, status"
+      "id, utc_date, stage, group_name, status, home_team_id, away_team_id, mkt_home_prob, mkt_draw_prob, mkt_away_prob, mkt_books"
     )
     .neq("status", "FINISHED")
     .not("home_team_id", "is", null)
     .not("away_team_id", "is", null)
     .order("utc_date", { ascending: true });
 
-  const { data: teams } = await supabase
-    .from("teams")
-    .select("id, name, elo");
-  const teamById = new Map<number, TeamRow>();
-  for (const t of teams ?? []) teamById.set(t.id, t as TeamRow);
+  const { data: teams } = await supabase.from("teams").select("id, name, elo");
+  const teamById = new Map<number, { id: number; name: string; elo: number }>();
+  for (const t of teams ?? []) teamById.set(t.id, t);
 
-  const llm = useLlm && hasLlm();
+  const { data: enr } = await supabase
+    .from("match_enrichment")
+    .select("match_id, home_elo_adj, away_elo_adj");
+  const enrById = new Map<number, { home: number; away: number }>();
+  for (const e of enr ?? [])
+    enrById.set(e.match_id, { home: e.home_elo_adj, away: e.away_elo_adj });
+
   let count = 0;
-
   for (const m of upcoming ?? []) {
     const home = teamById.get(m.home_team_id!);
     const away = teamById.get(m.away_team_id!);
     if (!home || !away) continue;
 
-    const model = predictMatch(home.elo, away.elo);
-    let probs = {
+    const e = enrById.get(m.id);
+    const effHome = home.elo + hostHfaFor(home.name) + (e?.home ?? 0);
+    const effAway = away.elo + hostHfaFor(away.name) + (e?.away ?? 0);
+
+    const model = predictMatch(effHome, effAway);
+    const modelProbs = {
       h: model.homeWinProb,
       d: model.drawProb,
       a: model.awayWinProb,
     };
-    let homePoss = model.homePossession;
-    let analysisMd: string | null = null;
-    let newsSummary: string | null = null;
-    let usedLlm = false;
+    const market =
+      m.mkt_home_prob != null
+        ? { h: m.mkt_home_prob, d: m.mkt_draw_prob ?? 0, a: m.mkt_away_prob ?? 0 }
+        : null;
+    const final = blend(modelProbs, market, MODEL_WEIGHT);
 
-    if (llm) {
-      const [hForm, aForm, hNews, aNews] = await Promise.all([
-        teamForm(home.id),
-        teamForm(away.id),
-        teamNewsHeadlines(home.id),
-        teamNewsHeadlines(away.id),
-      ]);
-      const c = await analyzeMatch({
-        homeTeam: home.name,
-        awayTeam: away.name,
-        stage: m.stage,
-        group: m.group_name,
-        kickoff: m.utc_date,
-        eloHome: home.elo,
-        eloAway: away.elo,
-        model,
-        homeForm: hForm,
-        awayForm: aForm,
-        homeNews: hNews,
-        awayNews: aNews,
-      });
-      if (c) {
-        probs = applyDeltas(
-          model,
-          c.homeWinDelta,
-          c.drawDelta,
-          c.awayWinDelta
-        );
-        homePoss = Math.max(
-          28,
-          Math.min(72, model.homePossession + Math.round(c.homePossessionDelta))
-        );
-        analysisMd = c.analysisMd;
-        newsSummary = c.newsSummary;
-        usedLlm = true;
-      }
-    }
+    const knockout = Boolean(m.stage && m.stage !== "GROUP_STAGE");
+    const sim = simulateMatch(effHome, effAway, { knockout, sims: 10000 });
 
-    const maxP = Math.max(probs.h, probs.d, probs.a);
+    const maxP = Math.max(final.h, final.d, final.a);
     const confidence = Math.max(0, Math.min(1, (maxP - 1 / 3) / (1 - 1 / 3)));
+    const version =
+      "elo-poisson-dc-v2" + (market ? "+market" : "") + (e ? "+facts" : "");
 
-    // retire previous latest prediction
     await supabase
       .from("predictions")
       .update({ is_latest: false })
@@ -368,46 +285,64 @@ export async function generatePredictions(useLlm = true): Promise<number> {
 
     await supabase.from("predictions").insert({
       match_id: m.id,
-      model_version: usedLlm
-        ? `elo-poisson-v1+${providerTag()}`
-        : "elo-poisson-v1",
-      home_win_prob: probs.h,
-      draw_prob: probs.d,
-      away_win_prob: probs.a,
+      model_version: version,
+      home_win_prob: final.h,
+      draw_prob: final.d,
+      away_win_prob: final.a,
+      model_home_prob: modelProbs.h,
+      model_draw_prob: modelProbs.d,
+      model_away_prob: modelProbs.a,
+      mkt_home_prob: market?.h ?? null,
+      mkt_draw_prob: market?.d ?? null,
+      mkt_away_prob: market?.a ?? null,
+      ensemble_weight: market ? MODEL_WEIGHT : null,
+      elo_home_eff: effHome,
+      elo_away_eff: effAway,
       pred_home_score: model.predHomeScore,
       pred_away_score: model.predAwayScore,
       pred_home_score_mode: model.modeHome,
       pred_away_score_mode: model.modeAway,
-      pred_home_possession: homePoss,
-      pred_away_possession: 100 - homePoss,
+      pred_home_possession: model.homePossession,
+      pred_away_possession: model.awayPossession,
       expected_goals_home: model.lambdaHome,
       expected_goals_away: model.lambdaAway,
       confidence,
-      scoreline_probs: model.topScorelines,
-      analysis_md: analysisMd,
-      news_summary: newsSummary,
-      used_llm: usedLlm,
+      scoreline_probs: model.topScorelines as unknown as Json,
+      p_btts: sim.pBtts,
+      p_over25: sim.pOver25,
+      p_under25: sim.pUnder25,
+      p_home_cs: sim.pHomeCs,
+      p_away_cs: sim.pAwayCs,
+      p_home_advance: sim.pHomeAdvance,
+      p_away_advance: sim.pAwayAdvance,
+      sim_count: sim.sims,
+      used_llm: false,
       is_latest: true,
     });
     count++;
   }
-
-  await log("predict", `${count} predictions generated (llm=${llm})`);
+  await log("predict", `${count} predictions generated`);
   return count;
 }
 
-/* ------------------------------- full run ---------------------------------- */
+/* ------------------------------- runners ----------------------------------- */
 
-export async function runFullSync(opts: { news?: boolean; llm?: boolean } = {}) {
-  if (!hasFootballDataKey()) {
-    throw new Error(
-      "FOOTBALL_DATA_API_KEY missing — add it to .env.local then re-run."
-    );
-  }
+/** Hourly deterministic refresh: fixtures, results/Elo, predictions. No LLM. */
+export async function runHourly() {
+  if (!hasFootballDataKey())
+    throw new Error("FOOTBALL_DATA_API_KEY missing — add it to .env.local.");
+  const fixtures = await syncFixtures();
+  const results = await processResults();
+  const predictions = await generatePredictions();
+  return { fixtures, results, predictions };
+}
+
+/** Full manual run including news (enrichment + odds have their own scripts). */
+export async function runFullSync(opts: { news?: boolean } = {}) {
   const fixtures = await syncFixtures();
   const results = await processResults();
   let news = 0;
   if (opts.news !== false) news = await syncNews();
-  const predictions = await generatePredictions(opts.llm !== false);
+  const predictions = await generatePredictions();
   return { fixtures, results, news, predictions };
 }

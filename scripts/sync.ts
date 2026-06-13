@@ -1,15 +1,12 @@
-import { runFullSync } from "../lib/sync";
+import { runHourly, runFullSync } from "../lib/sync";
 
 async function main() {
   const args = new Set(process.argv.slice(2));
-  const opts = {
-    news: !args.has("--no-news"),
-    llm: !args.has("--no-llm"),
-  };
-  console.log("Running full sync", opts, "...");
+  const full = args.has("--full"); // also refresh news
+  console.log(full ? "Full sync…" : "Hourly deterministic sync…");
   const t0 = Date.now();
   try {
-    const res = await runFullSync(opts);
+    const res = full ? await runFullSync() : await runHourly();
     console.log("Done in", ((Date.now() - t0) / 1000).toFixed(1), "s");
     console.log(JSON.stringify(res, null, 2));
     process.exit(0);

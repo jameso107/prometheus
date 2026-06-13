@@ -7,7 +7,12 @@
     "build": "next build",
     "start": "next start",
     "sync": "tsx --env-file=.env.local scripts/sync.ts",
-    "sync:fast": "tsx --env-file=.env.local scripts/sync.ts --no-llm --no-news"
+    "sync:full": "tsx --env-file=.env.local scripts/sync.ts --full",
+    "odds": "tsx --env-file=.env.local scripts/odds.ts",
+    "daily": "tsx --env-file=.env.local scripts/daily.ts",
+    "enrich": "tsx --env-file=.env.local scripts/enrich.ts",
+    "build-elo": "tsx --env-file=.env.local scripts/build-elo.ts",
+    "backtest": "tsx --env-file=.env.local scripts/backtest.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.104.1",

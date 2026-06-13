@@ -5,6 +5,7 @@ export type Team = Tables<"teams">;
 export type Match = Tables<"matches">;
 export type Prediction = Tables<"predictions">;
 export type NewsItem = Tables<"news_items">;
+export type Enrichment = Tables<"match_enrichment">;
 
 export type MatchFull = Match & {
   home: Team | null;
@@ -171,14 +172,33 @@ export async function getGroupStandings(group: string): Promise<StandingRow[]> {
   );
 }
 
+export async function getMatchEnrichment(
+  matchId: number
+): Promise<Enrichment | null> {
+  const { data } = await supabase
+    .from("match_enrichment")
+    .select("*")
+    .eq("match_id", matchId)
+    .maybeSingle();
+  return data ?? null;
+}
+
 export async function getAccuracyStats() {
   const { data } = await supabase
     .from("prediction_accuracy")
-    .select("outcome_correct, exact_score, brier_score, score_abs_error");
+    .select("outcome_correct, exact_score, brier_score, score_abs_error, rps, log_loss");
   const rows = data ?? [];
   const n = rows.length;
   if (!n)
-    return { n: 0, outcomeAcc: 0, exactRate: 0, avgBrier: 0, avgScoreErr: 0 };
+    return {
+      n: 0,
+      outcomeAcc: 0,
+      exactRate: 0,
+      avgBrier: 0,
+      avgScoreErr: 0,
+      avgRps: 0,
+      avgLogLoss: 0,
+    };
   const sum = (f: (r: (typeof rows)[number]) => number) =>
     rows.reduce((s, r) => s + f(r), 0);
   return {
@@ -187,7 +207,108 @@ export async function getAccuracyStats() {
     exactRate: sum((r) => (r.exact_score ? 1 : 0)) / n,
     avgBrier: sum((r) => r.brier_score ?? 0) / n,
     avgScoreErr: sum((r) => r.score_abs_error ?? 0) / n,
+    avgRps: sum((r) => r.rps ?? 0) / n,
+    avgLogLoss: sum((r) => r.log_loss ?? 0) / n,
   };
+}
+
+/** Reliability curve (pooled over the 3 outcome classes) + cumulative RPS. */
+export async function getCalibration() {
+  const { data } = await supabase
+    .from("prediction_accuracy")
+    .select(
+      "rps, prediction:predictions(home_win_prob,draw_prob,away_win_prob), match:matches(winner, utc_date)"
+    );
+  type Row = {
+    rps: number | null;
+    prediction: {
+      home_win_prob: number | null;
+      draw_prob: number | null;
+      away_win_prob: number | null;
+    } | null;
+    match: { winner: string | null; utc_date: string } | null;
+  };
+  const rows = ((data ?? []) as unknown as Row[]).filter(
+    (r) => r.prediction && r.match?.winner
+  );
+
+  // reliability: pool (predicted prob, did it happen) across home/draw/away
+  const bins = Array.from({ length: 10 }, () => ({ pred: 0, hit: 0, n: 0 }));
+  for (const r of rows) {
+    const p = r.prediction!;
+    const w = r.match!.winner!;
+    const pts: [number, number][] = [
+      [p.home_win_prob ?? 0, w === "HOME_TEAM" ? 1 : 0],
+      [p.draw_prob ?? 0, w === "DRAW" ? 1 : 0],
+      [p.away_win_prob ?? 0, w === "AWAY_TEAM" ? 1 : 0],
+    ];
+    for (const [prob, hit] of pts) {
+      const bi = Math.min(9, Math.max(0, Math.floor(prob * 10)));
+      bins[bi].pred += prob;
+      bins[bi].hit += hit;
+      bins[bi].n++;
+    }
+  }
+  const reliability = bins
+    .map((b, i) => ({
+      bin: i,
+      predicted: b.n ? b.pred / b.n : 0,
+      actual: b.n ? b.hit / b.n : 0,
+      n: b.n,
+    }))
+    .filter((b) => b.n > 0);
+
+  // cumulative RPS over time
+  const series = rows
+    .filter((r) => r.rps != null)
+    .sort((a, b) =>
+      (a.match!.utc_date ?? "").localeCompare(b.match!.utc_date ?? "")
+    );
+  let running = 0;
+  const timeline = series.map((r, i) => {
+    running += r.rps!;
+    return { i: i + 1, date: r.match!.utc_date, cumRps: running / (i + 1) };
+  });
+
+  return { reliability, timeline, n: rows.length };
+}
+
+/** Upcoming matches where our model most diverges from the de-vigged market. */
+export async function getDisagreements(limit = 8) {
+  const { data } = await supabase
+    .from("predictions")
+    .select(
+      "match_id, model_home_prob, model_draw_prob, model_away_prob, mkt_home_prob, mkt_draw_prob, mkt_away_prob, match:matches!inner(status, utc_date, home:teams!matches_home_team_id_fkey(tla,name), away:teams!matches_away_team_id_fkey(tla,name))"
+    )
+    .eq("is_latest", true)
+    .not("mkt_home_prob", "is", null);
+  type Row = {
+    match_id: number;
+    model_home_prob: number | null;
+    model_draw_prob: number | null;
+    model_away_prob: number | null;
+    mkt_home_prob: number | null;
+    mkt_draw_prob: number | null;
+    mkt_away_prob: number | null;
+    match: {
+      status: string;
+      utc_date: string;
+      home: { tla: string | null; name: string } | null;
+      away: { tla: string | null; name: string } | null;
+    } | null;
+  };
+  const rows = ((data ?? []) as unknown as Row[]).filter(
+    (r) => r.match && r.match.status !== "FINISHED"
+  );
+  const scored = rows.map((r) => {
+    const tvd =
+      (Math.abs((r.model_home_prob ?? 0) - (r.mkt_home_prob ?? 0)) +
+        Math.abs((r.model_draw_prob ?? 0) - (r.mkt_draw_prob ?? 0)) +
+        Math.abs((r.model_away_prob ?? 0) - (r.mkt_away_prob ?? 0))) /
+      2;
+    return { ...r, tvd };
+  });
+  return scored.sort((a, b) => b.tvd - a.tvd).slice(0, limit);
 }
 
 export async function getDataStatus() {

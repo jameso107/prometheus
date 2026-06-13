@@ -61,9 +61,14 @@ export function MatchCard({ match }: { match: MatchFull }) {
           />
           <div className="mt-2 flex items-center justify-between">
             <ConfidenceTag value={p.confidence} />
-            {p.used_llm && (
-              <span className="text-[10px] text-accent">✦ AI analysis</span>
-            )}
+            <span className="flex gap-1.5 text-[10px] text-muted">
+              {p.model_version?.includes("market") && (
+                <span className="text-home">✦ market</span>
+              )}
+              {p.model_version?.includes("facts") && (
+                <span className="text-accent">✦ facts</span>
+              )}
+            </span>
           </div>
         </div>
       )}
